@@ -1,281 +1,444 @@
 # makefun anchor 1f22369eb41f99442ab3d7785bef0fd2a8724098 round 34562717
-"""Funniest Screenshot On Your Phone.
+"""Funniest Screenshot On Your Phone - pure stdlib PNG renderer.
 
-Draws one 576x1024 PNG that looks like a genuine Android phone screenshot:
-a 1% battery status bar, an alarm notification firing on a national holiday,
-and a family WhatsApp group with 47 unread messages that are all just "wkwk".
-
-Stdlib + Pillow only, no network, no external images, fully deterministic.
+Draws a single 576x1024 phone screenshot (WhatsApp family group chat
+where everyone laughs at an alarm going off on a national holiday)
+using only the Python standard library: no Pillow, no fonts from disk,
+no network, no files outside this repo. Deterministic: two runs are
+byte-identical.
 """
+
+import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
-
-W, H = 576, 1024
+W = 576
+H = 1024
 OUT_DIR = "/output"
 OUT_PATH = "/output/entry.png"
 
-FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 
-# Palette (WhatsApp-like, real-app colours)
-CHAT_BG = (236, 229, 221)        # #ECE5DD
-BUBBLE_IN = (255, 255, 255)
-BUBBLE_OUT = (220, 248, 198)     # #DCF8C6
-WA_DARK = (7, 94, 84)            # #075E54
-WA_GREEN = (18, 140, 126)        # #128C7E
-SHADE_BG = (38, 38, 38)
-STATUS_BG = (20, 20, 20)
-RED = (211, 47, 47)
-DARK_TEXT = (32, 32, 32)
-GRAY_TEXT = (102, 102, 102)
-TIME_GRAY = (138, 138, 138)
-INPUT_BG = (240, 240, 240)
+# ---------------------------------------------------------------- raster
+def rgb(hexstr):
+    h = hexstr.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
 
 
-def load_font(bold, size):
-    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
-    try:
-        return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
-    except Exception:
-        try:
-            return ImageFont.load_default(size=size)
-        except Exception:
-            return ImageFont.load_default()
+BUF = bytearray(W * H * 3)
 
 
-def text_w(font, s):
-    return font.getlength(s)
+def set_px(x, y, c):
+    if 0 <= x < W and 0 <= y < H:
+        o = (y * W + x) * 3
+        BUF[o] = c[0]
+        BUF[o + 1] = c[1]
+        BUF[o + 2] = c[2]
 
 
-def rounded(draw, box, radius, fill=None, outline=None, width=1):
-    draw.rounded_rectangle(box, radius=radius, fill=fill, outline=outline, width=width)
+def fill_rect(x, y, w, h, c):
+    x0 = max(0, x)
+    y0 = max(0, y)
+    x1 = min(W, x + w)
+    y1 = min(H, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return
+    row = bytes(c) * (x1 - x0)
+    for yy in range(y0, y1):
+        o = (yy * W + x0) * 3
+        BUF[o:o + len(row)] = row
 
 
-def draw_laugh_face(draw, cx, cy, r=13):
-    """Small hand-drawn laughing-crying face (stands in for the emoji)."""
-    # Face
-    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(255, 217, 59),
-                 outline=(224, 168, 0), width=2)
-    # Closed laughing eyes: two short angled strokes like > <
-    draw.line([cx - r + 3, cy - 5, cx - r + 8, cy - 2, cx - r + 3, cy + 1],
-              fill=(60, 40, 0), width=2)
-    draw.line([cx + r - 3, cy - 5, cx + r - 8, cy - 2, cx + r - 3, cy + 1],
-              fill=(60, 40, 0), width=2)
-    # Open laughing mouth
-    draw.ellipse([cx - 6, cy + 1, cx + 6, cy + 9], fill=(90, 40, 20))
-    # Tears of joy
-    draw.ellipse([cx - r - 2, cy - 6, cx - r + 3, cy + 1], fill=(66, 165, 245))
-    draw.ellipse([cx + r - 3, cy - 6, cx + r + 2, cy + 1], fill=(66, 165, 245))
+def blend_rect(x, y, w, h, c, alpha):
+    """Flat semi-transparent fill (alpha 0..255) over existing pixels."""
+    inv = 255 - alpha
+    for yy in range(max(0, y), min(H, y + h)):
+        for xx in range(max(0, x), min(W, x + w)):
+            o = (yy * W + xx) * 3
+            BUF[o] = (c[0] * alpha + BUF[o] * inv) // 255
+            BUF[o + 1] = (c[1] * alpha + BUF[o + 1] * inv) // 255
+            BUF[o + 2] = (c[2] * alpha + BUF[o + 2] * inv) // 255
 
 
-def draw_status_bar(draw):
-    draw.rectangle([0, 0, W, 40], fill=STATUS_BG)
-    f_time = load_font(True, 24)
-    draw.text((18, 7), "07:00", font=f_time, fill=(255, 255, 255))
-    # Signal bars (ascending, right side)
-    bx = 384
-    for i, h in enumerate((7, 11, 15, 19)):
-        draw.rectangle([bx + i * 8, 30 - h, bx + i * 8 + 5, 30], fill=(255, 255, 255))
-    # WiFi arcs
-    cx, cy = 448, 31
-    for r in (7, 12, 17):
-        draw.arc([cx - r, cy - r, cx + r, cy + r], start=225, end=315,
-                 fill=(255, 255, 255), width=2)
-    draw.ellipse([cx - 2, cy - 3, cx + 2, cy + 1], fill=(255, 255, 255))
-    # Battery percentage + red battery icon
-    f_pct = load_font(True, 20)
-    draw.text((470, 9), "1%", font=f_pct, fill=(255, 255, 255))
-    draw.rounded_rectangle([512, 12, 550, 28], radius=4, outline=RED, width=2)
-    draw.rectangle([514, 14, 516, 26], fill=RED)  # 1% sliver of charge
-    draw.rectangle([552, 17, 556, 23], fill=RED)  # battery nub
+def fill_circle(cx, cy, r, c):
+    if r <= 0:
+        return
+    for dy in range(-r, r + 1):
+        dx = int(math.sqrt(r * r - dy * dy))
+        fill_rect(cx - dx, cy + dy, dx * 2 + 1, 1, c)
 
 
-def draw_alarm_card(draw, img):
-    # Soft drop shadow on its own layer (blurred, composited under the card)
-    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ld = ImageDraw.Draw(layer)
-    ld.rounded_rectangle([16, 58, 560, 172], radius=20, fill=(0, 0, 0, 90))
-    layer = layer.filter(ImageFilter.GaussianBlur(6))
-    base = img.convert("RGBA")
-    base.alpha_composite(layer)
-    img.paste(base.convert("RGB"), (0, 0))
-    draw = ImageDraw.Draw(img)
-    rounded(draw, [16, 54, 560, 168], 20, fill=(255, 255, 255))
-    # Alarm-clock icon: red circle, white clock face + bells
-    draw.ellipse([36, 85, 88, 137], fill=RED)
-    draw.ellipse([47, 96, 77, 126], outline=(255, 255, 255), width=3)
-    draw.line([52, 97, 46, 90], fill=(255, 255, 255), width=3)
-    draw.line([72, 97, 78, 90], fill=(255, 255, 255), width=3)
-    draw.line([62, 111, 62, 101], fill=(255, 255, 255), width=3)
-    draw.line([62, 111, 70, 111], fill=(255, 255, 255), width=3)
-    # Texts
-    f_title = load_font(True, 25)
-    draw.text((100, 74), "Alarm 06:30 berbunyi", font=f_title, fill=DARK_TEXT)
-    f_sub = load_font(False, 20)
-    draw.text((100, 112), "Hari ini libur nasional", font=f_sub, fill=GRAY_TEXT)
-    # "Matikan" button
-    rounded(draw, [436, 88, 548, 130], 21, fill=RED)
-    f_btn = load_font(True, 20)
-    label = "Matikan"
-    tw = text_w(f_btn, label)
-    draw.text((492 - tw / 2, 99), label, font=f_btn, fill=(255, 255, 255))
+def fill_ellipse(cx, cy, rx, ry, c):
+    if rx <= 0 or ry <= 0:
+        return
+    for dy in range(-ry, ry + 1):
+        t = 1.0 - (dy * dy) / float(ry * ry)
+        dx = int(rx * math.sqrt(max(0.0, t)))
+        fill_rect(cx - dx, cy + dy, dx * 2 + 1, 1, c)
 
 
-def draw_wa_header(draw):
-    draw.rectangle([0, 182, W, 252], fill=WA_DARK)
-    # Avatar circle with initials
-    draw.ellipse([28, 193, 76, 241], fill=(37, 211, 102))
-    f_av = load_font(True, 22)
-    label = "KB"
-    tw = text_w(f_av, label)
-    draw.text((52 - tw / 2, 206), label, font=f_av, fill=(255, 255, 255))
-    # Title + unread subtitle
-    f_title = load_font(True, 26)
-    draw.text((88, 190), "Keluarga Besar", font=f_title, fill=(255, 255, 255))
-    f_sub = load_font(False, 18)
-    draw.text((88, 222), "(47 pesan belum dibaca)", font=f_sub, fill=(191, 227, 222))
-    # Video-call icon
-    draw.rounded_rectangle([462, 205, 494, 229], radius=4, outline=(255, 255, 255), width=2)
-    draw.polygon([(494, 210), (510, 217), (494, 224)], fill=(255, 255, 255))
-    # Phone icon: curved handset (C-shape) with earpiece dots at both ends
-    draw.arc([518, 202, 550, 234], start=90, end=270, fill=(255, 255, 255), width=4)
-    draw.ellipse([531, 199, 539, 207], fill=(255, 255, 255))
-    draw.ellipse([531, 229, 539, 237], fill=(255, 255, 255))
+def ring(cx, cy, r, thick, c, bg):
+    """Ring of colour c on background bg (draw outer, then bg inner)."""
+    fill_circle(cx, cy, r, c)
+    fill_circle(cx, cy, r - thick, bg)
 
 
-def draw_pill(draw, cx, y, text, font, fill, text_fill):
-    tw = text_w(font, text)
-    w = int(tw) + 28
-    x0 = int(cx - w / 2)
-    rounded(draw, [x0, y, x0 + w, y + 30], 15, fill=fill)
-    draw.text((x0 + 14, y + 4), text, font=font, fill=text_fill)
+def rounded_rect(x, y, w, h, r, c):
+    if w <= 0 or h <= 0:
+        return
+    r = min(r, w // 2, h // 2)
+    fill_rect(x + r, y, w - 2 * r, h, c)
+    fill_rect(x, y + r, w, h - 2 * r, c)
+    fill_circle(x + r, y + r, r, c)
+    fill_circle(x + w - r - 1, y + r, r, c)
+    fill_circle(x + r, y + h - r - 1, r, c)
+    fill_circle(x + w - r - 1, y + h - r - 1, r, c)
 
 
-def draw_bubble(draw, y, name, name_color, message, time_str, with_face=False):
-    """One incoming chat bubble. Returns the y just below the bubble."""
-    f_name = load_font(True, 17)
-    f_msg = load_font(False, 24)
-    f_time = load_font(False, 15)
-    msg_w = text_w(f_msg, message)
-    if with_face:
-        msg_w += 40  # room for the drawn laughing face
-    time_w = text_w(f_time, time_str)
-    name_w = text_w(f_name, name)
-    inner_w = max(name_w, msg_w + 10 + time_w)
-    bw = int(inner_w) + 24
-    bh = 78
-    x0, y0 = 14, y
-    # Tail (points left)
-    draw.polygon([(x0, y0 + 12), (x0, y0 + 30), (x0 - 10, y0 + 16)], fill=BUBBLE_IN)
-    rounded(draw, [x0, y0, x0 + bw, y0 + bh], 14, fill=BUBBLE_IN)
-    draw.text((x0 + 12, y0 + 9), name, font=f_name, fill=name_color)
-    mx = x0 + 12
-    my = y0 + 36
-    draw.text((mx, my), message, font=f_msg, fill=DARK_TEXT)
+def draw_line(x0, y0, x1, y1, thick, c):
+    steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+    rad = max(1, thick // 2)
+    for i in range(steps + 1):
+        t = i / float(steps)
+        x = int(round(x0 + (x1 - x0) * t))
+        y = int(round(y0 + (y1 - y0) * t))
+        fill_circle(x, y, rad, c)
+
+
+def draw_arc(cx, cy, r, a0, a1, c, thick=3):
+    rad = max(1, thick // 2)
+    a = a0
+    while a <= a1:
+        th = math.radians(a)
+        x = int(round(cx + r * math.cos(th)))
+        y = int(round(cy + r * math.sin(th)))
+        fill_circle(x, y, rad, c)
+        a += 2
+
+
+def fill_polygon(points, c):
+    if not points:
+        return
+    ys = [p[1] for p in points]
+    for y in range(max(0, min(ys)), min(H - 1, max(ys)) + 1):
+        xs = []
+        n = len(points)
+        for i in range(n):
+            x0, y0 = points[i]
+            x1, y1 = points[(i + 1) % n]
+            if (y0 <= y < y1) or (y1 <= y < y0):
+                t = (y - y0) / float(y1 - y0)
+                xs.append(x0 + t * (x1 - x0))
+        xs.sort()
+        for i in range(0, len(xs) - 1, 2):
+            fill_rect(int(round(xs[i])), y, int(round(xs[i + 1])) - int(round(xs[i])) + 1, 1, c)
+
+
+def draw_check(x, y, s, c):
+    """One tick: polyline (0,6)-(4,10)-(11,1), scaled by s."""
+    draw_line(x, y + 6 * s, x + 4 * s, y + 10 * s, 2 * s, c)
+    draw_line(x + 4 * s, y + 10 * s, x + 11 * s, y + 1 * s, 2 * s, c)
+
+
+def draw_double_check(x, y, s, c):
+    draw_check(x, y, s, c)
+    draw_check(x + 8 * s, y, s, c)
+
+
+# ---------------------------------------------------------------- font
+# 5x7 bitmap font, '1' = on. Rows top to bottom.
+FONT = {
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
+    "C": ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
+    "D": ("11110", "10001", "10001", "10001", "10001", "10001", "11110"),
+    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
+    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
+    "G": ("01110", "10001", "10000", "10111", "10001", "10001", "01111"),
+    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "J": ("00111", "00010", "00010", "00010", "00010", "10010", "01100"),
+    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
+    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
+    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
+    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
+    "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
+    "Q": ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
+    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
+    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
+    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
+    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
+    "W": ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
+    "X": ("10001", "10001", "01010", "00100", "01010", "10001", "10001"),
+    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
+    "Z": ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
+    "a": ("00000", "00000", "01110", "00001", "01111", "10001", "01111"),
+    "b": ("10000", "10000", "10110", "11001", "10001", "10001", "11110"),
+    "c": ("00000", "00000", "01110", "10001", "10000", "10001", "01110"),
+    "d": ("00001", "00001", "01101", "10011", "10001", "10001", "01111"),
+    "e": ("00000", "00000", "01110", "10001", "11111", "10000", "01110"),
+    "f": ("00110", "01001", "01000", "01110", "01000", "01000", "01000"),
+    "g": ("00000", "01111", "10001", "10001", "01111", "00001", "01110"),
+    "h": ("10000", "10000", "10110", "11001", "10001", "10001", "10001"),
+    "i": ("00100", "00000", "01100", "00100", "00100", "00100", "01110"),
+    "j": ("00010", "00000", "00110", "00010", "00010", "00010", "01100"),
+    "k": ("10000", "10000", "10010", "10100", "11000", "10100", "10010"),
+    "l": ("01100", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "m": ("00000", "00000", "11010", "10101", "10101", "10101", "10101"),
+    "n": ("00000", "00000", "10110", "11001", "10001", "10001", "10001"),
+    "o": ("00000", "00000", "01110", "10001", "10001", "10001", "01110"),
+    "p": ("00000", "00000", "10110", "11001", "10001", "11110", "10000"),
+    "q": ("00000", "00000", "01101", "10011", "10001", "01111", "00001"),
+    "r": ("00000", "00000", "10110", "11001", "10000", "10000", "10000"),
+    "s": ("00000", "00000", "01111", "10000", "01110", "00001", "11110"),
+    "t": ("01000", "01000", "01110", "01000", "01000", "01001", "00110"),
+    "u": ("00000", "00000", "10001", "10001", "10001", "10011", "01101"),
+    "v": ("00000", "00000", "10001", "10001", "10001", "01010", "00100"),
+    "w": ("00000", "00000", "10001", "10101", "10101", "10101", "01010"),
+    "x": ("00000", "00000", "10001", "01010", "00100", "01010", "10001"),
+    "y": ("00000", "00000", "10001", "10001", "01111", "00001", "01110"),
+    "z": ("00000", "00000", "11111", "00010", "00100", "01000", "11111"),
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
+    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("01110", "10000", "10000", "11110", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00001", "01110"),
+    " ": ("00000", "00000", "00000", "00000", "00000", "00000", "00000"),
+    ".": ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
+    ",": ("00000", "00000", "00000", "00000", "01100", "00100", "01000"),
+    "(": ("00010", "00100", "01000", "01000", "01000", "00100", "00010"),
+    ")": ("01000", "00100", "00010", "00010", "00010", "00100", "01000"),
+    "%": ("11001", "11010", "00010", "00100", "01000", "01011", "10011"),
+    ":": ("00000", "01100", "01100", "00000", "01100", "01100", "00000"),
+    "!": ("00100", "00100", "00100", "00100", "00100", "00000", "00100"),
+    "?": ("01110", "10001", "00001", "00110", "00100", "00000", "00100"),
+    "'": ("00100", "00100", "01000", "00000", "00000", "00000", "00000"),
+    "-": ("00000", "00000", "00000", "01110", "00000", "00000", "00000"),
+}
+
+
+def text_width(s, scale):
+    if not s:
+        return 0
+    return len(s) * 6 * scale - scale
+
+
+def draw_text(x, y, s, scale, c):
+    cx = x
+    for ch in s:
+        glyph = FONT.get(ch, FONT[" "])
+        for row in range(7):
+            bits = glyph[row]
+            for col in range(5):
+                if bits[col] == "1":
+                    fill_rect(cx + col * scale, y + row * scale, scale, scale, c)
+        cx += 6 * scale
+    return cx
+
+
+# ---------------------------------------------------------------- png
+def png_chunk(kind, data):
+    out = struct.pack(">I", len(data)) + kind + data
+    out += struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return out
+
+
+def write_png(path):
+    raw = bytearray()
+    row_len = W * 3
+    for y in range(H):
+        raw.append(0)
+        raw.extend(BUF[y * row_len:(y + 1) * row_len])
+    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n"
+    png += png_chunk(b"IHDR", ihdr)
+    png += png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+    png += png_chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+    os.chmod(path, 0o644)
+
+
+# ---------------------------------------------------------------- scene
+BLACK = rgb("#111111")
+WHITE = rgb("#FFFFFF")
+GREY = rgb("#757575")
+TIME_GREY = rgb("#8696A0")
+CHAT_BG = rgb("#ECE5DD")
+GREEN_DARK = rgb("#075E54")
+GREEN = rgb("#25D366")
+GREEN_LIGHT = rgb("#DCF8C6")
+RED = rgb("#E53935")
+YELLOW = rgb("#FFD93B")
+BLUE_TICK = rgb("#53BDEB")
+
+
+def laughing_face(cx, cy, r):
+    fill_circle(cx, cy, r, YELLOW)
+    # closed laughing eyes: two downward arcs
+    draw_arc(cx - r // 2, cy - r // 4, r // 4, 200, 340, BLACK, 3)
+    draw_arc(cx + r // 2, cy - r // 4, r // 4, 200, 340, BLACK, 3)
+    # open mouth
+    fill_ellipse(cx, cy + r // 3, r // 2, r // 4, BLACK)
+    fill_ellipse(cx, cy + r // 3 + 2, r // 3, r // 6, rgb("#7B1F1F"))
+    # tears of joy at the sides
+    fill_ellipse(cx - r - 2, cy - r // 4, 3, 5, rgb("#29B6F6"))
+    fill_ellipse(cx + r + 2, cy - r // 4, 3, 5, rgb("#29B6F6"))
+
+
+def bubble_in(y, name, name_color, msg, when, face=False, h=58):
+    msg_w = text_width(msg, 3)
+    time_w = text_width(when, 2)
+    face_w = 52 if face else 0
+    content = msg_w + 10 + time_w + face_w
+    w = 14 + max(text_width(name, 2), content) + 16
+    x = 16
+    # soft flat shadow
+    rounded_rect(x + 3, y + 3, w, h, 14, rgb("#D8D0C3"))
+    rounded_rect(x, y, w, h, 14, WHITE)
+    fill_polygon([(x + 2, y + 14), (x - 8, y + 22), (x + 2, y + 32)], WHITE)
+    draw_text(x + 14, y + 8, name, 2, name_color)
+    mx = x + 14
+    draw_text(mx, y + 28, msg, 3, BLACK)
     tx = mx + msg_w + 10
-    if with_face:
-        draw_laugh_face(draw, int(mx + text_w(f_msg, message) + 22), int(my + 13))
-    draw.text((tx, my + 9), time_str, font=f_time, fill=TIME_GRAY)
-    return y0 + bh
+    if face:
+        laughing_face(tx + 18, y + 38, 17)
+        tx += 52
+    draw_text(tx, y + 35, when, 2, TIME_GREY)
+    return y + h
 
 
-def draw_bubble_out(draw, y, message, time_str):
-    """One outgoing (own) chat bubble, right-aligned. Returns y below it."""
-    f_msg = load_font(False, 24)
-    f_time = load_font(False, 15)
-    f_check = load_font(True, 16)
-    msg_w = text_w(f_msg, message)
-    time_w = text_w(f_time, time_str)
-    checks_w = text_w(f_check, "✓✓")
-    bw = int(msg_w + 10 + time_w + 6 + checks_w) + 24
-    bh = 54
-    x1, y0 = 562, y
-    x0 = x1 - bw
-    # Tail (points right)
-    draw.polygon([(x1, y0 + 12), (x1, y0 + 30), (x1 + 10, y0 + 16)], fill=BUBBLE_OUT)
-    rounded(draw, [x0, y0, x1, y0 + bh], 14, fill=BUBBLE_OUT)
-    draw.text((x0 + 12, y0 + 12), message, font=f_msg, fill=DARK_TEXT)
-    tx = x0 + 12 + msg_w + 10
-    draw.text((tx, y0 + 21), time_str, font=f_time, fill=TIME_GRAY)
-    draw.text((tx + time_w + 6, y0 + 20), "✓✓", font=f_check, fill=(83, 189, 235))
-    return y0 + bh
+def draw_scene():
+    # whole phone background: white top, chat cream below
+    fill_rect(0, 0, W, H, WHITE)
+    fill_rect(0, 252, W, 632, CHAT_BG)
 
+    # ---- a. status bar, y 0-40, dark
+    fill_rect(0, 0, W, 40, rgb("#141414"))
+    draw_text(18, 9, "07:00", 3, WHITE)
+    # signal: 4 rising bars
+    for i, bh in enumerate((6, 10, 14, 18)):
+        fill_rect(372 + i * 9, 30 - bh, 6, bh, WHITE)
+    # wifi: arcs + dot
+    draw_arc(440, 30, 14, 200, 340, WHITE, 3)
+    draw_arc(440, 30, 9, 200, 340, WHITE, 3)
+    fill_circle(440, 29, 2, WHITE)
+    # battery 1%
+    draw_text(458, 13, "1%", 2, WHITE)
+    fill_rect(492, 13, 44, 14, RED)  # outline via red frame
+    fill_rect(494, 15, 40, 10, rgb("#141414"))
+    fill_rect(494, 15, 2, 10, RED)  # 1% sliver
+    fill_rect(538, 17, 4, 6, RED)  # nub
 
-def draw_chat(draw):
-    draw.rectangle([0, 252, W, 884], fill=CHAT_BG)
-    f_pill = load_font(True, 16)
-    draw_pill(draw, W / 2, 264, "HARI INI", f_pill, (214, 234, 243), (90, 90, 90))
-    f_unread = load_font(True, 18)
-    draw_pill(draw, W / 2, 302, "47 pesan belum dibaca", f_unread,
-              WA_GREEN, (255, 255, 255))
+    # ---- b. alarm notification card, y 54-168
+    rounded_rect(20, 58, 544, 114, 18, rgb("#DDDDDD"))
+    rounded_rect(16, 54, 544, 114, 18, WHITE)
+    # alarm clock icon: red circle, white face, black hands
+    fill_circle(62, 111, 28, RED)
+    fill_circle(62, 111, 20, WHITE)
+    draw_line(62, 111, 62, 97, 3, BLACK)
+    draw_line(62, 111, 72, 115, 3, BLACK)
+    draw_line(42, 88, 36, 82, 3, RED)
+    draw_line(82, 88, 88, 82, 3, RED)
+    draw_text(104, 68, "Alarm 06:30 berbunyi", 3, BLACK)
+    draw_text(104, 102, "Hari ini libur nasional", 2, GREY)
+    # red "Matikan" button, bottom right of the card
+    rounded_rect(438, 118, 106, 34, 17, RED)
+    draw_text(450, 128, "Matikan", 2, WHITE)
 
-    y = 344
-    chats = [
-        ("Ayah", (30, 136, 229), "wkwk", "06:58", False),
-        ("Kakak", (67, 160, 71), "wkwkwk", "06:58", False),
-        ("Paman", (239, 108, 0), "WKWK", "06:59", True),
-        ("Bude", (142, 36, 170), "wkwkwkwk", "06:59", False),
-        ("Ibu", (216, 27, 96), "yang penting hadir, nak", "07:00", False),
-    ]
-    for name, color, msg, t, face in chats:
-        y = draw_bubble(draw, y, name, color, msg, t, with_face=face) + 10
+    # ---- c. WhatsApp header, y 182-252
+    fill_rect(0, 182, W, 70, GREEN_DARK)
+    fill_circle(42, 217, 23, GREEN)
+    draw_text(26, 207, "KB", 3, WHITE)
+    draw_text(80, 194, "Keluarga Besar", 3, WHITE)
+    draw_text(80, 222, "(47 pesan belum dibaca)", 2, rgb("#A8D5CE"))
+    # video-call icon
+    rounded_rect(462, 204, 28, 20, 4, WHITE)
+    fill_polygon([(490, 204), (508, 214), (490, 224)], WHITE)
+    # phone icon: curved handset (arc + earpiece/mouthpiece ends)
+    draw_arc(542, 206, 12, 90, 180, WHITE, 5)
+    fill_circle(530, 206, 5, WHITE)
+    fill_circle(542, 218, 5, WHITE)
 
-    # Own reply, then Ibu typing again
-    y = draw_bubble_out(draw, y, "wkwk", "07:00") + 10
+    # ---- d. chat area
+    # pill HARI INI
+    pill1_w = text_width("HARI INI", 2) + 40
+    px = (W - pill1_w) // 2
+    rounded_rect(px, 264, pill1_w, 26, 13, rgb("#E8EEF2"))
+    draw_text(px + 20, 271, "HARI INI", 2, rgb("#54656F"))
+    # pill 47 pesan belum dibaca
+    pill2_w = text_width("47 pesan belum dibaca", 2) + 40
+    px2 = (W - pill2_w) // 2
+    rounded_rect(px2, 298, pill2_w, 26, 13, GREEN)
+    draw_text(px2 + 20, 305, "47 pesan belum dibaca", 2, WHITE)
 
-    # "Ibu sedang mengetik..." indicator
-    f_typ = load_font(False, 18)
-    draw.text((18, y + 6), "Ibu sedang mengetik", font=f_typ, fill=(110, 110, 110))
-    tw = text_w(f_typ, "Ibu sedang mengetik")
+    y = 338
+    y = bubble_in(y, "Ayah", rgb("#2E7D32"), "wkwk", "06:58") + 10
+    y = bubble_in(y, "Kakak", rgb("#1565C0"), "wkwkwk", "06:58") + 10
+    y = bubble_in(y, "Paman", rgb("#E65100"), "WKWK", "06:59", face=True, h=72) + 10
+    y = bubble_in(y, "Bude", rgb("#6A1B9A"), "wkwkwkwk", "06:59") + 10
+    y = bubble_in(y, "Ibu", rgb("#C2185B"), "yang penting hadir, nak", "07:00") + 12
+
+    # outgoing bubble, right aligned, green, double blue ticks
+    msg = "wkwk"
+    when = "07:00"
+    msg_w = text_width(msg, 3)
+    time_w = text_width(when, 2)
+    tick_w = 22
+    w = 14 + msg_w + 10 + time_w + 8 + tick_w + 16
+    x = W - 16 - w
+    rounded_rect(x + 3, y + 3, w, 58, 14, rgb("#D8D0C3"))
+    rounded_rect(x, y, w, 58, 14, GREEN_LIGHT)
+    fill_polygon([(x + w - 2, y + 14), (x + w + 8, y + 22), (x + w - 2, y + 32)], GREEN_LIGHT)
+    mx = x + 14
+    draw_text(mx, y + 19, msg, 3, BLACK)
+    tx = mx + msg_w + 10
+    draw_text(tx, y + 26, when, 2, TIME_GREY)
+    draw_double_check(tx + time_w + 8, y + 24, 1, BLUE_TICK)
+    y += 58 + 18
+
+    # typing indicator
+    draw_text(16, y, "Ibu sedang mengetik", 2, GREY)
+    dot_x = 16 + text_width("Ibu sedang mengetik", 2) + 14
     for i in range(3):
-        cx = int(18 + tw + 12 + i * 12)
-        draw.ellipse([cx, y + 11, cx + 7, y + 18], fill=(110, 110, 110))
+        fill_circle(dot_x + i * 14, y + 7, 4, GREY)
 
+    # ---- e. typing bar y 884-952, nav bar y 952-1024
+    fill_rect(0, 884, W, 68, rgb("#F0F0F0"))
+    rounded_rect(16, 898, 448, 40, 20, WHITE)
+    draw_text(32, 912, "Ketik pesan...", 2, GREY)
+    # smiley inside input
+    ring(420, 918, 11, 2, GREY, WHITE)
+    fill_circle(416, 915, 1, GREY)
+    fill_circle(424, 915, 1, GREY)
+    draw_arc(420, 918, 5, 20, 160, GREY, 2)
+    # mic button
+    fill_circle(520, 918, 20, GREEN)
+    rounded_rect(516, 906, 8, 16, 4, WHITE)
+    draw_arc(520, 922, 8, 20, 160, WHITE, 3)
+    draw_line(520, 930, 520, 936, 2, WHITE)
 
-def draw_input_bar(draw):
-    draw.rectangle([0, 884, W, 952], fill=INPUT_BG)
-    rounded(draw, [16, 898, 500, 942], 22, fill=(255, 255, 255))
-    # Smiley inside the field
-    draw.ellipse([28, 908, 48, 928], outline=(150, 150, 150), width=2)
-    draw.ellipse([33, 914, 36, 917], fill=(150, 150, 150))
-    draw.ellipse([41, 914, 44, 917], fill=(150, 150, 150))
-    draw.arc([33, 913, 43, 924], start=20, end=160, fill=(150, 150, 150), width=2)
-    f_hint = load_font(False, 22)
-    draw.text((56, 906), "Ketik pesan...", font=f_hint, fill=(153, 153, 153))
-    # Mic button
-    draw.ellipse([507, 897, 549, 939], fill=WA_GREEN)
-    draw.rounded_rectangle([522, 905, 534, 924], radius=6, fill=(255, 255, 255))
-    draw.arc([518, 912, 538, 930], start=0, end=180, fill=(255, 255, 255), width=2)
-    draw.line([528, 930, 528, 934], fill=(255, 255, 255), width=2)
-
-
-def draw_nav_bar(draw):
-    draw.rectangle([0, 952, W, H], fill=(0, 0, 0))
-    # Back: left-pointing triangle outline
-    draw.line([(120, 988), (94, 974), (94, 1002), (120, 988)],
-              fill=(255, 255, 255), width=3, joint="curve")
-    # Home: circle outline
-    draw.ellipse([275, 975, 301, 1001], outline=(255, 255, 255), width=3)
-    # Recent apps: rounded-square outline
-    draw.rounded_rectangle([452, 975, 478, 1001], radius=4,
-                           outline=(255, 255, 255), width=3)
+    fill_rect(0, 952, W, 72, rgb("#000000"))
+    # back: triangle pointing left
+    fill_polygon([(96, 988), (124, 972), (124, 1004)], WHITE)
+    # home: ring
+    ring(288, 988, 14, 3, WHITE, rgb("#000000"))
+    # recent: square outline
+    fill_rect(454, 974, 28, 28, WHITE)
+    fill_rect(457, 977, 22, 22, rgb("#000000"))
 
 
 def main():
-    img = Image.new("RGB", (W, H), CHAT_BG)
-    draw = ImageDraw.Draw(img)
-    draw_status_bar(draw)
-    draw_alarm_card(draw, img)
-    draw_wa_header(draw)
-    draw_chat(draw)
-    draw_input_bar(draw)
-    draw_nav_bar(draw)
-
-    # Create /output if missing. Never inspect or change /output's own mode:
-    # on the grader it is a 0777 root-owned mount; only the file mode is ours.
+    draw_scene()
     os.makedirs(OUT_DIR, exist_ok=True)
-    img.save(OUT_PATH, format="PNG")
-    os.chmod(OUT_PATH, 0o644)
+    write_png(OUT_PATH)
 
 
 if __name__ == "__main__":
